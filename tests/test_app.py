@@ -1,4 +1,6 @@
+import contextlib
 import sqlite3
+import threading
 
 import pytest
 
@@ -343,3 +345,284 @@ def test_second_active_plan_rejected(client, conn):
     r = create(client, [(1, 2, "丙"), (2, 1, "丁")], temp=8)
     assert r.status_code == 400
     assert conn.execute("SELECT COUNT(*) FROM plans").fetchone()[0] == 1
+
+
+# --------------------------------------------------------------------------
+# 查号读库开销：记录真实执行的 SELECT
+# --------------------------------------------------------------------------
+
+_SELECT_PREFIX = ("SELECT",)
+
+
+@contextlib.contextmanager
+def _trace_request_sql(conn, monkeypatch):
+    """在 with 块内记录真实执行的 SELECT。
+
+    测试夹具的 app context 会让请求复用同一个连接；生产里每个请求
+    通常新建连接。两种情况都覆盖，才能测到真实的读库语句。
+    """
+    statements: list[str] = []
+
+    def callback(sql: str) -> None:
+        if sql.lstrip().upper().startswith(_SELECT_PREFIX):
+            statements.append(" ".join(sql.split()))
+
+    conn.set_trace_callback(callback)
+    real_connect = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        created = real_connect(*args, **kwargs)
+        created.set_trace_callback(callback)
+        return created
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    try:
+        yield statements
+    finally:
+        conn.set_trace_callback(None)
+
+
+def _setup_two_cycles(client):
+    """4 件展品、两个互换循环；返回方案 id。"""
+    r = create(
+        client,
+        [(1, 2, "甲讲解"), (2, 1, "乙讲解"), (3, 4, "丙讲解"), (4, 3, "丁讲解")],
+        temp=5,
+    )
+    return int(r.headers["Location"].rstrip("/").split("/")[-1])
+
+
+def test_first_lookup_does_not_select_explanations_until_hit(
+    client, conn, monkeypatch
+):
+    from app import service
+
+    service.clear_lookup_cache()
+    plan_id = _setup_two_cycles(client)
+
+    with _trace_request_sql(conn, monkeypatch) as statements:
+        # 首笔查号（查无此号）也不该取讲解。
+        html = client.get(f"/gallery/lookup?number=7&plan={plan_id}").get_data(
+            as_text=True
+        )
+
+    assert "没有这个号码" in html
+    assert statements, "没有捕获到 SQL，探针失效"
+    joins = [s for s in statements if "JOIN" in s.upper()]
+    assert not joins, f"查号不应联表读讲解，实际：{joins}"
+    explanation_reads = [
+        s
+        for s in statements
+        if "EXPLANATION" in s.upper() or s.upper().startswith("SELECT * FROM EXHIBITS")
+    ]
+    assert not explanation_reads, f"未命中时不应读讲解，实际：{explanation_reads}"
+
+
+def test_first_lookup_reads_only_the_matched_explanation(
+    client, conn, monkeypatch
+):
+    from app import service
+
+    service.clear_lookup_cache()
+    plan_id = _setup_two_cycles(client)
+
+    with _trace_request_sql(conn, monkeypatch) as statements:
+        html = client.get(f"/gallery/lookup?number=1&plan={plan_id}").get_data(
+            as_text=True
+        )
+
+    assert "甲讲解" in html
+    explanation_reads = [s for s in statements if "EXPLANATION" in s.upper()]
+    assert len(explanation_reads) == 1, explanation_reads
+    # 只按主键读一条：没有 JOIN，也没有 SELECT *
+    assert "JOIN" not in explanation_reads[0].upper()
+    assert "SELECT *" not in explanation_reads[0].upper()
+    # 首笔时展品元数据只读 id / 初始号，不带讲解。
+    metadata = [s for s in statements if "FROM EXHIBITS WHERE PLAN_ID" in s.upper()]
+    assert metadata and all("EXPLANATION" not in s.upper() for s in metadata), metadata
+
+
+def test_swapping_lookup_reads_no_explanation(client, conn, monkeypatch):
+    from app import service
+
+    service.clear_lookup_cache()
+    plan_id = _setup_two_cycles(client)
+    assert "甲讲解" in client.get(
+        f"/gallery/lookup?number=1&plan={plan_id}"
+    ).get_data(as_text=True)
+    issue(client, plan_id)  # 进入换牌中
+
+    with _trace_request_sql(conn, monkeypatch) as statements:
+        html = client.get(f"/gallery/lookup?number=1&plan={plan_id}").get_data(
+            as_text=True
+        )
+    assert "暂时无法提供讲解" in html
+    explanation_reads = [s for s in statements if "EXPLANATION" in s.upper()]
+    assert not explanation_reads, f"换牌中不应读讲解，实际：{explanation_reads}"
+
+
+def test_cached_lookups_skip_instruction_history(client, conn, monkeypatch):
+    from app import service
+
+    service.clear_lookup_cache()
+    plan_id = _setup_two_cycles(client)
+
+    client.get(f"/gallery/lookup?number=1&plan={plan_id}")  # 首笔：建立快照
+
+    with _trace_request_sql(conn, monkeypatch) as statements:
+        # 同一个进程、同一方案，没有任何派工 / 确认 / 撤回。
+        for number in (2, 3, 4, 5, 7):
+            client.get(f"/gallery/lookup?number={number}&plan={plan_id}")
+
+    assert statements, "没有捕获到 SQL，探针失效"
+    history_reads = [
+        s for s in statements if "FROM INSTRUCTIONS" in s.upper()
+    ]
+    assert not history_reads, f"缓存有效时不应重放指令流水，实际：{history_reads}"
+    # 每次查号只允许：版本号探测 / 方案读取 / 命中时一条讲解。
+    for s in statements:
+        upper = s.upper()
+        assert (
+            "PLAN_STATE_REVISIONS" in upper
+            or "FROM EXHIBITS WHERE ID" in upper
+            or "FROM PLANS" in upper
+        ), s
+
+
+def test_issue_and_report_invalidate_cache_immediately(client, conn):
+    from app import service
+
+    service.clear_lookup_cache()
+    plan_id = _setup_two_cycles(client)
+
+    html = client.get(f"/gallery/lookup?number=1&plan={plan_id}").get_data(as_text=True)
+    assert "甲讲解" in html
+
+    issue(client, plan_id)
+    # 派工后：新旧两号换牌中，同一进程也必须立刻看到。
+    html = client.get(f"/gallery/lookup?number=1&plan={plan_id}").get_data(as_text=True)
+    assert "暂时无法提供讲解" in html
+    html = client.get(f"/gallery/lookup?number=5&plan={plan_id}").get_data(as_text=True)
+    assert "暂时无法提供讲解" in html
+
+    ins = pending_id(conn, plan_id)
+    row = conn.execute("SELECT * FROM instructions WHERE id=?", (ins,)).fetchone()
+    report(client, ins, row["from_number"])  # 撤回
+    html = client.get(f"/gallery/lookup?number=1&plan={plan_id}").get_data(as_text=True)
+    assert "甲讲解" in html
+
+    issue(client, plan_id)
+    ins = pending_id(conn, plan_id)
+    row = conn.execute("SELECT * FROM instructions WHERE id=?", (ins,)).fetchone()
+    report(client, ins, row["to_number"])  # 确认：甲到 5 号
+    html = client.get(f"/gallery/lookup?number=5&plan={plan_id}").get_data(as_text=True)
+    assert "甲讲解" in html
+
+
+def test_default_entry_follows_current_plan(client, conn):
+    from app import service
+
+    service.clear_lookup_cache()
+    first = _setup_two_cycles(client)
+    # 默认入口（不带 plan）指向进行中的方案。
+    html = client.get("/gallery").get_data(as_text=True)
+    assert f"plan={first}" in html
+
+    # 走完第一个方案。
+    for _ in range(20):
+        issue(client, first)
+        ins = pending_id(conn, first)
+        if ins is None:
+            break
+        row = conn.execute("SELECT * FROM instructions WHERE id=?", (ins,)).fetchone()
+        report(client, ins, row["to_number"])
+    assert conn.execute("SELECT status FROM plans WHERE id=?", (first,)).fetchone()[0] == "completed"
+
+    r = create(client, [(11, 12, "戊讲解"), (12, 11, "己讲解")], temp=13)
+    second = int(r.headers["Location"].rstrip("/").split("/")[-1])
+    # 新方案成为进行中：默认入口跟着切换。
+    html = client.get("/gallery").get_data(as_text=True)
+    assert f"plan={second}" in html
+
+    # 带方案号的链接仍查指定方案。
+    assert "甲讲解" in client.get(
+        f"/gallery/lookup?number=2&plan={first}"
+    ).get_data(as_text=True)
+    assert "戊讲解" in client.get(
+        f"/gallery/lookup?number=11&plan={second}"
+    ).get_data(as_text=True)
+
+
+def test_other_process_commit_visible_to_existing_process(tmp_path):
+    """A 进程先建缓存，B 进程派工后，A 进程下一次查号必须看到新状态。"""
+    from app import service
+
+    service.clear_lookup_cache()
+    db = str(tmp_path / "shared.db")
+    app_a = create_app({"DATABASE": db, "TESTING": True, "SECRET_KEY": "a"})
+    app_b = create_app({"DATABASE": db, "TESTING": True, "SECRET_KEY": "b"})
+    ca, cb = app_a.test_client(), app_b.test_client()
+
+    r = ca.post(
+        "/clerk/plans",
+        data={
+            "explanation": ["甲讲解", "乙讲解"],
+            "current_number": ["1", "2"],
+            "target_number": ["2", "1"],
+            "temp_number": "9",
+        },
+    )
+    plan_id = int(r.headers["Location"].rstrip("/").split("/")[-1])
+
+    # A 先查一次，建立进程内快照。
+    html = ca.get(f"/gallery/lookup?number=1&plan={plan_id}").get_data(as_text=True)
+    assert "甲讲解" in html
+
+    # B 派工（另一进程，另一个连接）。
+    cb.post(f"/clerk/plans/{plan_id}/instructions")
+
+    # A 必须看到换牌中，不能继续用旧快照。
+    html = ca.get(f"/gallery/lookup?number=1&plan={plan_id}").get_data(as_text=True)
+    assert "暂时无法提供讲解" in html, html
+    html = ca.get(f"/gallery/lookup?number=9&plan={plan_id}").get_data(as_text=True)
+    assert "暂时无法提供讲解" in html
+
+
+def test_reader_sees_one_committed_state_during_concurrent_writes(
+    client, conn, tmp_path
+):
+    """查询落在单个已提交快照上：不能看到别人未提交的换牌状态。"""
+    from app import service
+
+    service.clear_lookup_cache()
+    plan_id = _setup_two_cycles(client)
+
+    assert "甲讲解" in client.get(
+        f"/gallery/lookup?number=1&plan={plan_id}"
+    ).get_data(as_text=True)
+
+    # 另一个连接开写事务，插入待核对指令但先不提交。
+    other = sqlite3.connect(
+        str(tmp_path / "test.db"),
+        timeout=15,
+        isolation_level=None,
+        check_same_thread=False,
+    )
+    other.row_factory = sqlite3.Row
+    other.execute("BEGIN IMMEDIATE")
+    other.execute(
+        """INSERT INTO instructions (plan_id, step_index, exhibit_id, from_number,
+                                     to_number, status, created_at)
+           SELECT plan_id, 0, id, 1, 5, 'pending', 'now' FROM exhibits
+            WHERE plan_id=? AND initial_number=1""",
+        (plan_id,),
+    )
+    try:
+        html = client.get(f"/gallery/lookup?number=1&plan={plan_id}").get_data(
+            as_text=True
+        )
+        assert "甲讲解" in html, html  # 未提交的指令不可见
+        assert "暂时无法提供讲解" not in html, html
+    finally:
+        other.execute("ROLLBACK")
+        other.close()

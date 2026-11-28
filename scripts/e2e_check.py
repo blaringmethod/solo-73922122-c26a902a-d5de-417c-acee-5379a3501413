@@ -7,7 +7,8 @@
 覆盖：
   1. 录入 4 件展品（两个循环），校验最少步数。
   2. 逐步发出指令、故意填错号码、确认 / 撤回。
-  3. 游客查号：待核对时新旧号「换牌中」，其余号按现牌。
+  3. 游客查号：待核对时新旧号「换牌中」，其余号按现牌；
+     同进程连查多个号码、换牌前后的结果都核对一遍。
   4. 中断续办：停在待核对指令，由 RESTART_CMD 启新进程（同库），
      并用 /healthz 的 boot_id 确认确实换了进程，再接着办。
   5. 重复上报已处理指令不改变状态。
@@ -126,6 +127,18 @@ def main() -> int:
     check("换牌中" in html, "游客查 5 号（新号）：换牌中")
     html = request(f"/gallery/lookup?number=2&plan={plan_id}")[2]
     check("青瓷瓶" in html, "游客查 2 号：仍按现牌给出讲解")
+    html = request(f"/gallery/lookup?number=4&plan={plan_id}")[2]
+    check("木雕佛像" in html, "游客查 4 号：仍按现牌给出讲解")
+    html = request(f"/gallery/lookup?number=6&plan={plan_id}")[2]
+    check("没有这个号码" in html, "游客查 6 号：查无此号")
+
+    print("2b) 同一进程连续查号（无派工 / 确认 / 撤回）")
+    # 默认入口随进行中的方案走；带 plan 的链接查指定方案。
+    html = request("/gallery")[2]
+    check(f"plan={plan_id}" in html, "默认入口指向当前进行中的方案")
+    for number, keyword in ((2, "青瓷瓶"), (3, "玉璧"), (4, "木雕佛像"), (1, "换牌中"), (5, "换牌中")):
+        html = request(f"/gallery/lookup?number={number}&plan={plan_id}")[2]
+        check(keyword in html, f"连查 {number} 号 -> {keyword}")
 
     print("3) 上报：错号保留、旧号撤回、新号确认")
     status, result = post_json(f"/clerk/instructions/{ins1['id']}/report", {"number": 3})
@@ -205,6 +218,14 @@ def main() -> int:
           "重复上报已确认指令不改变状态", str(again))
     html = request(f"/gallery/lookup?number=2&plan={plan_id}")[2]
     check("青铜鼎" in html, "重复上报后查号结果不变")
+
+    print("8) 完成后默认入口与指定方案")
+    html = request("/gallery")[2]
+    check(f"plan={plan_id}" in html, "默认入口仍指向最近方案")
+    html = request(f"/gallery/lookup?number=1&plan={plan_id}")[2]
+    check("青瓷瓶" in html, "带方案号链接查指定方案")
+    html = request(f"/gallery/lookup?number=5&plan={plan_id}")[2]
+    check("临时空号" in html, "5 号是临时空号，不读讲解")
 
     print()
     if _failures:

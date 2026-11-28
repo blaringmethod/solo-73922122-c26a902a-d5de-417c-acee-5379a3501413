@@ -6,6 +6,8 @@ from flask import (
     Blueprint,
     current_app,
     flash,
+    g,
+    has_app_context,
     jsonify,
     redirect,
     render_template,
@@ -14,12 +16,25 @@ from flask import (
 )
 
 from . import service
-from .db import get_db
+from .db import get_db, read_snapshot
 from .service import BusinessError
 
 bp = Blueprint("main", __name__)
 
 MAX_EXHIBITS = service.MAX_EXHIBITS
+
+
+@bp.teardown_request
+def _rollback_open_snapshot(_exc: BaseException | None = None) -> None:
+    """只读快照必须在本次请求内结束。
+
+    Flask 默认在首次使用模板时才编译模板；若把 SQLite 只读事务留到那一刻，
+    模板里的 lazy lookup 会让事务横跨渲染，长时间占住快照。这里在模板
+    全部求值完成后统一收尾，保证每个请求都从一份已提交状态读、也及时放锁。
+    """
+    conn = g.get("db") if has_app_context() else None
+    if conn is not None and conn.in_transaction:
+        conn.rollback()
 
 
 def _wants_json() -> bool:
@@ -32,25 +47,27 @@ def _wants_json() -> bool:
 
 
 def _plan_context(conn, plan) -> dict:
-    state = service.compute_state(conn, plan)
-    exhibits = service.get_exhibits(conn, plan.id)
-    rows = [
-        {
-            "id": int(e["id"]),
-            "position": int(e["position"]),
-            "explanation": e["explanation"],
-            "initial": int(e["initial_number"]),
-            "target": int(e["target_number"]),
-            "current": state.exhibit_numbers[int(e["id"])],
-        }
-        for e in exhibits
-    ]
+    with read_snapshot(conn):
+        state = service.compute_state(conn, plan)
+        exhibits = service.get_exhibits(conn, plan.id)
+        rows = [
+            {
+                "id": int(e["id"]),
+                "position": int(e["position"]),
+                "explanation": e["explanation"],
+                "initial": int(e["initial_number"]),
+                "target": int(e["target_number"]),
+                "current": state.exhibit_numbers[int(e["id"])],
+            }
+            for e in exhibits
+        ]
+        instructions = service.get_instructions(conn, plan.id)
     return {
         "plan": plan,
         "state": state,
         "rows": rows,
         "pending": state.pending,
-        "instructions": service.get_instructions(conn, plan.id),
+        "instructions": instructions,
         "can_issue": state.pending is None and plan.status == "active",
         "empty_number": state.empty_number,
     }
@@ -69,14 +86,16 @@ def healthz():
 @bp.get("/clerk")
 def clerk():
     conn = get_db()
-    active = service.get_active_plan(conn)
-    plan = active or service.get_latest_plan(conn)
-    context = _plan_context(conn, plan) if plan else None
+    with read_snapshot(conn):
+        active = service.get_active_plan(conn)
+        plan = active or service.get_latest_plan(conn)
+        plans = service.list_plans(conn)
+        context = _plan_context(conn, plan) if plan else None
     return render_template(
         "clerk.html",
         active=active,
         context=context,
-        plans=service.list_plans(conn),
+        plans=plans,
     )
 
 
@@ -154,7 +173,8 @@ def create_plan():
 @bp.get("/clerk/plans/<int:plan_id>")
 def plan_detail(plan_id: int):
     conn = get_db()
-    plan = service.get_plan(conn, plan_id)
+    with read_snapshot(conn):
+        plan = service.get_plan(conn, plan_id)
     if plan is None:
         return render_template("not_found.html", message="方案不存在。"), 404
     context = _plan_context(conn, plan)
@@ -218,16 +238,17 @@ def issue_instruction(plan_id: int):
 @bp.get("/clerk/instructions/<int:instruction_id>")
 def instruction_detail(instruction_id: int):
     conn = get_db()
-    instruction = conn.execute(
-        """SELECT i.*, e.explanation, e.position, e.target_number
-             FROM instructions i JOIN exhibits e ON e.id = i.exhibit_id
-            WHERE i.id = ?""",
-        (instruction_id,),
-    ).fetchone()
-    if instruction is None:
-        return render_template("not_found.html", message="指令不存在。"), 404
-    plan = service.get_plan(conn, int(instruction["plan_id"]))
-    reports = service.get_reports(conn, instruction_id)
+    with read_snapshot(conn):
+        instruction = conn.execute(
+            """SELECT i.*, e.explanation, e.position, e.target_number
+                 FROM instructions i JOIN exhibits e ON e.id = i.exhibit_id
+                WHERE i.id = ?""",
+            (instruction_id,),
+        ).fetchone()
+        if instruction is None:
+            return render_template("not_found.html", message="指令不存在。"), 404
+        plan = service.get_plan(conn, int(instruction["plan_id"]))
+        reports = service.get_reports(conn, instruction_id)
     return render_template(
         "instruction.html",
         instruction=instruction,
@@ -276,10 +297,15 @@ def gallery():
         plan_id = int(request.args["plan"]) if request.args.get("plan") else None
     except ValueError:
         plan_id = None
-    plan = service.resolve_lookup_plan(conn, plan_id)
+    # 方案与号码列表取自同一份已提交快照，馆员同时操作也不会串。
+    with read_snapshot(conn):
+        plan = service.resolve_lookup_plan(conn, plan_id)
+        numbers = []
+        if plan is not None:
+            state = service.get_lookup_state(conn, plan)
+            numbers = list(state.numbers)
     if plan is None:
         return render_template("gallery.html", plan=None, numbers=[], result=None)
-    numbers = service.gallery_numbers(conn, plan)
     return render_template(
         "gallery.html",
         plan=plan,
@@ -294,14 +320,22 @@ def gallery_lookup():
     conn = get_db()
     raw = request.args.get("number", "").strip()
     plan_id_raw = request.args.get("plan", "").strip()
-    plan = service.resolve_lookup_plan(
-        conn, int(plan_id_raw) if plan_id_raw.isdigit() else None
-    )
+    with read_snapshot(conn):
+        plan = service.resolve_lookup_plan(
+            conn, int(plan_id_raw) if plan_id_raw.isdigit() else None
+        )
+        numbers: list[int] = []
+        result = None
+        if plan is not None:
+            # 一份快照服务本次查询的所有读取。
+            state = service.get_lookup_state(conn, plan)
+            numbers = list(state.numbers)
+            if raw.isdigit():
+                result = service.lookup(conn, plan, int(raw), state=state)
     if plan is None:
         return render_template(
             "gallery.html", plan=None, numbers=[], result=None, query=raw
         )
-    numbers = service.gallery_numbers(conn, plan)
 
     if not raw.isdigit():
         return (
@@ -316,7 +350,6 @@ def gallery_lookup():
             400,
         )
 
-    result = service.lookup(conn, plan, int(raw))
     return render_template(
         "gallery.html",
         plan=plan,

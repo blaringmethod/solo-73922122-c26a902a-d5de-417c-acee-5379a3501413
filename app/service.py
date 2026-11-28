@@ -18,10 +18,13 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from .db import write_tx
+from flask import current_app, has_app_context
+
+from .db import read_snapshot, write_tx
 from .planner import PlanError, plan_swaps
 
 MAX_EXHIBITS = 12
@@ -225,6 +228,11 @@ def create_plan(
                 "UPDATE plans SET status = 'completed', completed_at = ? WHERE id = ?",
                 (created, plan_id),
             )
+        # 新方案的状态版本从 0 开始；查号缓存以版本号判定是否过期。
+        conn.execute(
+            "INSERT INTO plan_state_revisions (plan_id, revision) VALUES (?, 0)",
+            (plan_id,),
+        )
 
     plan = get_plan(conn, plan_id)
     assert plan is not None
@@ -297,6 +305,8 @@ def issue_next_instruction(
             "UPDATE plans SET next_step_index = ? WHERE id = ?",
             (next_index + 1, plan_id),
         )
+        # 派工改变「换牌中」的号码与可查范围，版本 +1。
+        _bump_revision(conn, plan_id)
         instruction = conn.execute(
             "SELECT * FROM instructions WHERE id = ?", (int(cur.lastrowid),)
         ).fetchone()
@@ -364,6 +374,8 @@ def report_instruction(
                 (number, _now(), instruction_id),
             )
             _record_report(conn, instruction_id, text, number, "confirmed")
+            # 确认改变牌号事实与待核对号码，版本 +1。
+            _bump_revision(conn, plan_id)
             message = "现场已是新号，换牌已确认。"
             if _maybe_complete_plan(conn, plan):
                 message += "全部展品已到位，临时号已空出，方案完成。"
@@ -387,6 +399,8 @@ def report_instruction(
                 (number, _now(), instruction_id),
             )
             _record_report(conn, instruction_id, text, number, "withdrawn")
+            # 撤回结束「换牌中」，号码恢复原讲解，版本 +1。
+            _bump_revision(conn, plan_id)
             # 该步作废，允许重发同一步：仅当它仍是最后发出的那步。
             if int(plan["next_step_index"]) == int(instruction["step_index"]) + 1:
                 conn.execute(
@@ -472,36 +486,181 @@ class LookupResult:
     exhibit: sqlite3.Row | None = None
 
 
+# 游客查号缓存：号码快照只在派工 / 确认 / 撤回后才会失效。
+#
+# 键为（数据库路径, 方案 id）。数据库路径保证测试里多个库互不串味；
+# 值是最近一次从已提交快照推导出的号码 -> 展品 id 映射。
+# 失效不靠猜：每次业务变更都在同一个写事务里把 plan_state_revisions
+# 的版本号 +1，查号时先读版本号，版本一致就直接用缓存。
+# 别的进程提交后，本进程下一次查询读到的版本号会变，缓存随之作废。
+_LOOKUP_CACHE: dict[tuple[str, int], "LookupState"] = {}
+_LOOKUP_CACHE_LOCK = threading.Lock()
+_LOOKUP_CACHE_LIMIT = 128
+
+
+def clear_lookup_cache() -> None:
+    """清空进程内查号缓存（测试或诊断用）。"""
+    with _LOOKUP_CACHE_LOCK:
+        _LOOKUP_CACHE.clear()
+
+
+def _cache_namespace(conn: sqlite3.Connection) -> str:
+    """缓存按数据库文件隔离，避免同进程里的多个库互相串味。"""
+    if has_app_context():
+        return str(current_app.config.get("DATABASE", ""))
+    try:
+        row = conn.execute("PRAGMA database_list").fetchone()
+        return str(row["file"] or "")
+    except sqlite3.Error:  # pragma: no cover - 仅在诊断路径
+        return ""
+
+
+def _get_revision(conn: sqlite3.Connection, plan_id: int) -> int:
+    """读方案状态版本号；旧库还没有这一行时视为 0。
+
+    只读一行，不碰任何讲解或指令流水。
+    """
+    row = conn.execute(
+        "SELECT revision FROM plan_state_revisions WHERE plan_id = ?", (plan_id,)
+    ).fetchone()
+    return int(row["revision"]) if row else 0
+
+
+def _bump_revision(conn: sqlite3.Connection, plan_id: int) -> None:
+    """业务变更点调用；必须与变更处在同一个写事务里。"""
+    conn.execute(
+        """INSERT INTO plan_state_revisions (plan_id, revision) VALUES (?, 1)
+           ON CONFLICT (plan_id) DO UPDATE SET revision = revision + 1""",
+        (plan_id,),
+    )
+
+
+@dataclass(frozen=True)
+class LookupState:
+    """查号所需的全部事实；解释词不在其中，命中后再按 id 单独取。"""
+
+    revision: int
+    locations: dict[int, int]  # 号码 -> 展品 id
+    pending_from: int | None
+    pending_to: int | None
+    empty_number: int
+    numbers: tuple[int, ...]  # 可查询号码（初始号码 + 临时号）
+
+
+def _build_lookup_state(
+    conn: sqlite3.Connection, plan: PlanSummary, revision: int
+) -> LookupState:
+    """从一份已提交快照推导号码状态。
+
+    只读展品的 id / 初始号（不带讲解词），再重放已确认指令；
+    讲解词留给命中号码时按 id 单独读取。
+    """
+    exhibits = conn.execute(
+        """SELECT id, initial_number FROM exhibits
+            WHERE plan_id = ? ORDER BY position""",
+        (plan.id,),
+    ).fetchall()
+    locations: dict[int, int] = {}
+    numbers: set[int] = {plan.temp_number}
+    for row in exhibits:
+        exhibit_id = int(row["id"])
+        number = int(row["initial_number"])
+        locations[number] = exhibit_id
+        numbers.add(number)
+
+    empty = plan.temp_number
+    confirmed = conn.execute(
+        """SELECT exhibit_id, from_number, to_number FROM instructions
+            WHERE plan_id = ? AND status = 'confirmed' ORDER BY id""",
+        (plan.id,),
+    ).fetchall()
+    for row in confirmed:
+        src, dst = int(row["from_number"]), int(row["to_number"])
+        locations.pop(src, None)
+        locations[dst] = int(row["exhibit_id"])
+        empty = src
+
+    pending = conn.execute(
+        """SELECT from_number, to_number FROM instructions
+            WHERE plan_id = ? AND status = 'pending'""",
+        (plan.id,),
+    ).fetchone()
+    pending_from = int(pending["from_number"]) if pending else None
+    pending_to = int(pending["to_number"]) if pending else None
+
+    return LookupState(
+        revision=revision,
+        locations=locations,
+        pending_from=pending_from,
+        pending_to=pending_to,
+        empty_number=empty,
+        numbers=tuple(sorted(numbers)),
+    )
+
+
+def get_lookup_state(conn: sqlite3.Connection, plan: PlanSummary) -> LookupState:
+    """取号码快照：版本一致走进程内缓存，否则从当前已提交快照重建。
+
+    同一请求内可复用返回值，避免重复读版本号；跨请求一律重新取，
+    所以别的进程提交后立即生效。
+    """
+    revision = _get_revision(conn, plan.id)
+    key = (_cache_namespace(conn), plan.id)
+    with _LOOKUP_CACHE_LOCK:
+        cached = _LOOKUP_CACHE.get(key)
+    if cached is not None and cached.revision == revision:
+        return cached
+
+    state = _build_lookup_state(conn, plan, revision)
+    with _LOOKUP_CACHE_LOCK:
+        _LOOKUP_CACHE[key] = state
+        while len(_LOOKUP_CACHE) > _LOOKUP_CACHE_LIMIT:
+            _LOOKUP_CACHE.pop(next(iter(_LOOKUP_CACHE)))
+    return state
+
+
 def resolve_lookup_plan(
     conn: sqlite3.Connection, plan_id: int | None
 ) -> PlanSummary | None:
-    """游客页使用的方案：指定 > 进行中 > 最近一个。"""
+    """游客页使用的方案：指定 > 进行中 > 最近一个。
+
+    不指定方案时每次都重新取，所以默认入口会随当前方案切换。
+    """
     if plan_id is not None:
         return get_plan(conn, plan_id)
     return get_active_plan(conn) or get_latest_plan(conn)
 
 
-def lookup(conn: sqlite3.Connection, plan: PlanSummary, number: int) -> LookupResult:
-    """按号码查讲解；待核对指令的新旧两号一律提示换牌中。"""
-    state = compute_state(conn, plan)
-    if state.pending is not None:
-        swapping = {
-            int(state.pending["from_number"]),
-            int(state.pending["to_number"]),
-        }
-        if number in swapping:
+def lookup(
+    conn: sqlite3.Connection,
+    plan: PlanSummary,
+    number: int,
+    *,
+    state: LookupState | None = None,
+) -> LookupResult:
+    """按号码查讲解。
+
+    号码状态优先查进程内快照；只有「命中展品」时才按展品 id
+    单独读取这一条讲解词。换牌中 / 空号 / 查无此号都不读讲解。
+    传入 state 可复用同一请求里已取到的快照。
+    """
+    with read_snapshot(conn):
+        if state is None:
+            state = get_lookup_state(conn, plan)
+        if state.pending_from is not None and number in (
+            state.pending_from,
+            state.pending_to,
+        ):
             return LookupResult(query=number, kind="swapping")
 
-    exhibit = state.locations.get(number)
-    if exhibit is not None:
-        return LookupResult(query=number, kind="found", exhibit=exhibit)
-    if number == plan.temp_number:
-        return LookupResult(query=number, kind="empty")
-    return LookupResult(query=number, kind="unknown")
-
-
-def gallery_numbers(conn: sqlite3.Connection, plan: PlanSummary) -> list[int]:
-    """游客页可查询的号码（展品号码 + 临时号），升序。"""
-    numbers = {int(e["initial_number"]) for e in get_exhibits(conn, plan.id)}
-    numbers.add(plan.temp_number)
-    return sorted(numbers)
+        exhibit_id = state.locations.get(number)
+        if exhibit_id is not None:
+            exhibit = conn.execute(
+                "SELECT id, position, explanation FROM exhibits WHERE id = ?",
+                (exhibit_id,),
+            ).fetchone()
+            if exhibit is not None:
+                return LookupResult(query=number, kind="found", exhibit=exhibit)
+        if number == plan.temp_number:
+            return LookupResult(query=number, kind="empty")
+        return LookupResult(query=number, kind="unknown")

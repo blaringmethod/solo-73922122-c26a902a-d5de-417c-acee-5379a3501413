@@ -54,6 +54,16 @@ CREATE INDEX IF NOT EXISTS idx_instructions_plan_step
 CREATE INDEX IF NOT EXISTS idx_instructions_confirmed
     ON instructions (plan_id, exhibit_id) WHERE status = 'confirmed';
 
+-- 查号快照版本：每次派工 / 确认 / 撤回都在同一个写事务里 +1。
+-- 游客查号用它判断进程内推导出的号码快照是否仍然有效；
+-- 因为版本号随业务变更一起提交，所以别的进程提交后，本进程下一次
+-- 查询读到的就是新版本，不会继续用旧快照。
+-- 旧数据库没有这张表也没关系：启动时自动补建，没有行时按版本 0 处理。
+CREATE TABLE IF NOT EXISTS plan_state_revisions (
+    plan_id  INTEGER PRIMARY KEY REFERENCES plans (id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL DEFAULT 0
+);
+
 -- 上报记录仅作审计，不参与牌号状态计算。
 CREATE TABLE IF NOT EXISTS reports (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,

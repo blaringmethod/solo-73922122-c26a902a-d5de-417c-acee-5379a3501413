@@ -16,7 +16,9 @@ def get_db() -> sqlite3.Connection:
     if "db" not in g:
         db_path = current_app.config["DATABASE"]
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(
+        # 持有工厂引用：测试可替换 sqlite3.connect，请求内仍取到替换后的版本。
+        connect = sqlite3.connect
+        conn = connect(
             db_path,
             timeout=15,
             isolation_level=None,  # 手动控制事务
@@ -69,3 +71,24 @@ def write_tx(conn: sqlite3.Connection):
         raise
     else:
         conn.commit()
+
+
+@contextmanager
+def read_snapshot(conn: sqlite3.Connection):
+    """只读事务：所有读取都落在同一份已提交快照上。
+
+    WAL 模式下，BEGIN 后的第一条 SELECT 会固定快照；此后即使别的进程
+    提交了变更，本次事务也不会看到半新半旧的数据。写事务不受影响。
+    已在事务中（例如路由层已开启快照）时直接复用，不再嵌套 BEGIN。
+    """
+    if conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN")
+    try:
+        yield
+    except BaseException:
+        conn.rollback()
+        raise
+    else:
+        conn.execute("COMMIT")

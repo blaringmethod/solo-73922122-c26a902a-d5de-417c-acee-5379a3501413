@@ -40,6 +40,30 @@ DATABASE_PATH=./instance/gallery.db python3 -m app          # 开发服务器
    - 输入墙上号码，或点号码按钮。
    - 有指令待核对时，**新旧两号都显示「换牌中」**，不给讲解；其余号码按现牌查。
    - 已确认/已撤回的指令被重复上报，不改变任何状态，后续指令与查号结果保持原样。
+   - 默认入口随当前进行中的方案切换；带 `?plan=<id>` 的链接始终查指定方案。
+   - 查号只读取本次命中展品的那一条讲解；换牌中 / 空号 / 查无此号都不读讲解。
+   - 同一进程连续查同一方案时，首笔之后若没有任何派工、确认或撤回，
+     后续查号只读一行方案状态版本号，不再重放指令流水。
+
+## 查号读库开销
+
+游客查号是本项目唯一的只读热点，做了两处收敛：
+
+1. **讲解按命中取**：号码状态只由展品 id / 初始号与已确认指令推导，
+   不含讲解词；号码命中展品后才按展品主键取回这一条讲解。
+   换牌中 / 空号 / 查无此号完全不读讲解表。
+2. **号码快照按版本失效**：每次派工、确认、撤回都在同一个写事务里把
+   `plan_state_revisions.revision` +1。查号先读这一行（一行、带主键），
+   版本与进程内快照一致就直接复用，否则按当前已提交快照重建。
+   版本号随业务变更一起提交，所以别的进程提交后，本进程下一次查号
+   立即读到新版本，不会继续用旧快照。
+
+每次查询都包在一个只读事务（`BEGIN`）里：WAL 模式下第一条查询固定
+快照，整次查号（方案、号码、讲解）来自同一份已提交状态，不会读到别的
+进程正在写、尚未提交的中间态。读事务在请求结束前收尾，不耽误馆员写库。
+
+`plan_state_revisions` 由启动时的 `schema.sql` 自动补建，旧库不需要重录；
+旧数据没有版本行时按版本 0 处理，与缓存逻辑兼容。
 
 ## 最少步数原理
 
@@ -85,5 +109,6 @@ tests/test_app.py     自动化测试
 - `POST /clerk/plans`（表单）→ 302 方案页
 - `POST /clerk/plans/<id>/instructions?format=json` → `{ok, created, instruction:{id,step_index,from_number,to_number,status}}`，新发出为 201，已有待核对为 200
 - `POST /clerk/instructions/<id>/report?format=json`，body `{"number": 3}` → `{ok, result, instruction_status, changed, message}`，`result ∈ {confirmed, withdrawn, mismatch, invalid, already_finalized}`
-- `GET /gallery/lookup?number=3&plan=<id>`（HTML）
+- `GET /gallery`（默认入口，随进行中的方案切换）
+- `GET /gallery/lookup?number=3&plan=<id>`（HTML；不带 `plan` 时同默认入口）
 - `GET /healthz` → `{"ok": true, "boot_id": "..."}`（`boot_id` 每次进程启动变化，便于确认重启）
